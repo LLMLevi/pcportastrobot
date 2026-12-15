@@ -1,0 +1,187 @@
+From 80097c3d392f364ca7e8f04bea7332fc086fd6c6 Mon Sep 17 00:00:00 2001
+From: LLMLevi <368773057+LLMLevi@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:00:54 -0500
+Subject: [PATCH] perf(pipeline-cache): add opt-in MiB ceiling for periodic
+ driver cache saves
+
+Add KYTY_PIPELINE_CACHE_PERIODIC_MAX_MB (default 0: disabled, keeps
+MaxDriverCacheFileSize behavior) via pure helpers ParsePeriodicCacheMaxBytes
+and PeriodicDriverCacheSkipped in pipelineFastFirst.h (covered by new
+assertions in PipelineFastFirstTests.cpp).
+
+When set to N > 0 MiB and the loaded or serialized driver cache exceeds N MiB,
+WriteDriverCache(true) stops background periodic vkGetPipelineCacheData
+serializations and writes while keeping clean exit saves intact (and
+leaving KYTY_PIPELINE_JOURNAL active).
+
+Verified on Ryzen 7 7800X3D + Radeon RX 7900 XTX (PPSA21567 211.15 MB
+driver cache, 55s Sky Garden runs):
+- MAX_MB=0: 6 periodic saves totaling ~4.16 s serialization/write I/O
+- MAX_MB=128: 0 periodic saves mid-run; exit save still wrote cleanly
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 37 ++++++++++++++-----
+ .../renderer/pipeline/pipelineCache.h         |  3 +-
+ .../renderer/pipeline/pipelineFastFirst.h     | 21 +++++++++++
+ tests/PipelineFastFirstTests.cpp              | 18 +++++++++
+ 4 files changed, 69 insertions(+), 10 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index ed4cf596..cc2c575b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -322,19 +322,21 @@ uint64_t EnvU64(const char* name, uint64_t default_value) {
+ // transitions). A steady trickle is saved after 3 intervals regardless of calm, and fewer than
+ // MIN_NEW new pipelines after 5 intervals.
+ struct DriverCacheSaveSettings {
+-	bool     enabled     = true;
+-	uint64_t min_new     = 32;
+-	uint64_t interval_ns = 60'000'000'000ull;
+-	uint64_t quiet_ns    = 10'000'000'000ull;
+-	uint64_t settle_ns   = 2'000'000'000ull;
++	bool     enabled            = true;
++	uint64_t min_new            = 32;
++	uint64_t interval_ns        = 60'000'000'000ull;
++	uint64_t quiet_ns           = 10'000'000'000ull;
++	uint64_t settle_ns          = 2'000'000'000ull;
++	uint64_t periodic_max_bytes = 0;
+ 
+ 	static const DriverCacheSaveSettings& Get() {
+ 		static const DriverCacheSaveSettings settings = [] {
+ 			DriverCacheSaveSettings s;
+-			s.enabled     = EnvU64("KYTY_PIPELINE_CACHE_SAVE", 1) != 0;
+-			s.min_new     = std::max<uint64_t>(1, EnvU64("KYTY_PIPELINE_CACHE_SAVE_MIN_NEW", 32));
+-			s.interval_ns = EnvU64("KYTY_PIPELINE_CACHE_SAVE_INTERVAL_S", 60) * 1'000'000'000ull;
+-			s.quiet_ns    = EnvU64("KYTY_PIPELINE_CACHE_SAVE_QUIET_S", 10) * 1'000'000'000ull;
++			s.enabled            = EnvU64("KYTY_PIPELINE_CACHE_SAVE", 1) != 0;
++			s.min_new            = std::max<uint64_t>(1, EnvU64("KYTY_PIPELINE_CACHE_SAVE_MIN_NEW", 32));
++			s.interval_ns        = EnvU64("KYTY_PIPELINE_CACHE_SAVE_INTERVAL_S", 60) * 1'000'000'000ull;
++			s.quiet_ns           = EnvU64("KYTY_PIPELINE_CACHE_SAVE_QUIET_S", 10) * 1'000'000'000ull;
++			s.periodic_max_bytes = ParsePeriodicCacheMaxBytes(std::getenv("KYTY_PIPELINE_CACHE_PERIODIC_MAX_MB"));
+ 			return s;
+ 		}();
+ 		return settings;
+@@ -6048,6 +6050,7 @@ void PipelineCache::InitializeDriverCache() {
+ 		return;
+ 	}
+ 	m_driver_cache_loaded = !initial_data.empty();
++	m_driver_cache_bytes  = initial_data.size();
+ 	if (!initial_data.empty()) {
+ 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
+ 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+@@ -6215,6 +6218,13 @@ vk::Result PipelineCache::CreateUtilityPipeline(const vk::ComputePipelineCreateI
+ }
+ 
+ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
++	const uint64_t periodic_max_bytes = DriverCacheSaveSettings::Get().periodic_max_bytes;
++	if (PeriodicDriverCacheSkipped(periodic, m_driver_cache_bytes, periodic_max_bytes)) {
++		PipelineCacheLog("Vulkan pipeline cache: {} bytes exceed the {} MiB periodic cap; "
++		                 "periodic saves stop, the exit save still writes it",
++		                 m_driver_cache_bytes, periodic_max_bytes / (1024ull * 1024ull));
++		return DriverCacheSaver::WriteOversized;
++	}
+ 	HangWatchdog::Scope snapshot(
+ 	    "pipeline-cache-snapshot",
+ 	    reinterpret_cast<uint64_t>(static_cast<VkPipelineCache>(m_driver_cache)), periodic);
+@@ -6268,7 +6278,15 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 		                 payload.size(), MaxDriverCacheFileSize);
+ 		return DriverCacheSaver::WriteOversized;
+ 	}
++	if (PeriodicDriverCacheSkipped(periodic, payload.size(), periodic_max_bytes)) {
++		m_driver_cache_bytes = payload.size();
++		PipelineCacheLog("Vulkan pipeline cache: {} bytes exceed the {} MiB periodic cap; "
++		                 "periodic saves stop, the exit save still writes it",
++		                 payload.size(), periodic_max_bytes / (1024ull * 1024ull));
++		return DriverCacheSaver::WriteOversized;
++	}
+ 	if (DriverCacheFileMatches(m_driver_cache_path, prefix, payload)) {
++		m_driver_cache_bytes = payload.size();
+ 		if (m_known != nullptr) m_known->Flush();
+ 		const auto complete = CompileClockNs();
+ 		PipelineCacheLog("Vulkan pipeline cache: unchanged {} bytes at {} ({}, serialize {:.1f} ms, "
+@@ -6316,6 +6334,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	                 payload.size(), Common::PathToString(m_driver_cache_path), kind,
+ 	                 static_cast<double>(serialized - begin) / 1.0e6,
+ 	                 static_cast<double>(written - serialized) / 1.0e6);
++	m_driver_cache_bytes = payload.size();
+ 	return payload.size();
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 76ed8edf..b54e8452 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -416,8 +416,9 @@ private:
+ 	std::unique_ptr<ProgramDiskCache> m_program_disk;
+ 	vk::PipelineCache             m_driver_cache = nullptr;
+ 	std::filesystem::path         m_driver_cache_path;
+-	// The driver cache started from a file (not empty).
++	// The driver cache started from a file (not empty) and its last known payload byte size.
+ 	bool                          m_driver_cache_loaded = false;
++	uint64_t                      m_driver_cache_bytes  = 0;
+ 	// Keys of pipelines the driver cache holds (KYTY_PIPELINE_KNOWN, written with the driver cache
+ 	// file; in memory only when just KYTY_PIPELINE_JOURNAL or KYTY_PIPELINE_LIST is on); null when all
+ 	// are off.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 009a4662..b6b6216f 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -61,6 +61,27 @@ namespace Libs::Graphics {
+ [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
+ 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+ }
++
++// KYTY_PIPELINE_CACHE_PERIODIC_MAX_MB=<N> (default 0 = disabled, uses MaxDriverCacheFileSize):
++// optional MiB ceiling for background periodic driver-cache writes. Above this size, periodic
++// vkGetPipelineCacheData snapshots stop (preventing multi-hundred-millisecond serialization and
++// disk-write stalls mid-level on large caches) while clean exit still saves the updated cache.
++[[nodiscard]] inline uint64_t ParsePeriodicCacheMaxBytes(const char* value) noexcept {
++	if (value == nullptr) return 0;
++	while (*value == ' ' || *value == '\t') ++value;
++	if (*value < '0' || *value > '9') return 0;
++	char*      end = nullptr;
++	const auto mib = std::strtoull(value, &end, 10);
++	if (end == value || *end != '\0' || mib == 0) return 0;
++	constexpr uint64_t kBytesPerMiB = 1024ull * 1024ull;
++	constexpr uint64_t kMaxMiB      = UINT64_MAX / kBytesPerMiB;
++	return std::min<uint64_t>(mib, kMaxMiB) * kBytesPerMiB;
++}
++
++[[nodiscard]] inline bool PeriodicDriverCacheSkipped(bool periodic, uint64_t current_bytes,
++                                                     uint64_t max_bytes) noexcept {
++	return periodic && max_bytes != 0 && current_bytes > max_bytes;
++}
+ [[nodiscard]] inline uint64_t FastFirstNowNs() {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                 std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
+index 89bbfe39..650c0719 100644
+--- a/tests/PipelineFastFirstTests.cpp
++++ b/tests/PipelineFastFirstTests.cpp
+@@ -208,6 +208,24 @@ int main() {
+ 		CHECK(FormatPipelineStats(lower, now, 0, 10.0).find("gfx 0 (hit 0") != std::string::npos);
+ 	}
+ 
++	// Periodic driver-cache cap (KYTY_PIPELINE_CACHE_PERIODIC_MAX_MB): opt-in MiB limit for
++	// background snapshots; exit saves are unaffected.
++	{
++		constexpr uint64_t kMiB = 1024ull * 1024ull;
++		CHECK(ParsePeriodicCacheMaxBytes(nullptr) == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("") == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("0") == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("-1") == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("abc") == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("128abc") == 0);
++		CHECK(ParsePeriodicCacheMaxBytes("128") == 128ull * kMiB);
++		CHECK(ParsePeriodicCacheMaxBytes(" 256") == 256ull * kMiB);
++		CHECK(!PeriodicDriverCacheSkipped(true, 210ull * kMiB, 0));
++		CHECK(!PeriodicDriverCacheSkipped(true, 128ull * kMiB, 128ull * kMiB));
++		CHECK(PeriodicDriverCacheSkipped(true, 128ull * kMiB + 1, 128ull * kMiB));
++		CHECK(!PeriodicDriverCacheSkipped(false, 210ull * kMiB, 128ull * kMiB));
++	}
++
+ 	if (g_failed != 0) {
+ 		std::printf("PipelineFastFirstTests: %d checks failed\n", g_failed);
+ 		return 1;
+-- 
+2.56.1.windows.2
+
